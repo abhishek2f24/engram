@@ -1,0 +1,150 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Engram — the agent whose brain you can watch</title>
+<style>
+  :root{--bg:#0b0e14;--panel:#11151f;--line:#1f2533;--text:#dbe2f0;--dim:#7b86a0;
+        --fact:#4da3ff;--preference:#ff7ad9;--event:#ffc24d;--relation:#7dffa9;
+        --entity:#9b8cff;--dead:#444c5e;--accent:#4da3ff}
+  *{box-sizing:border-box;margin:0}
+  body{background:var(--bg);color:var(--text);font:14px/1.5 ui-sans-serif,system-ui,Segoe UI,sans-serif;height:100vh;display:flex;flex-direction:column}
+  header{padding:10px 18px;border-bottom:1px solid var(--line);display:flex;align-items:center;gap:14px}
+  header h1{font-size:16px;letter-spacing:.5px}
+  header .badge{font-size:11px;color:var(--dim);border:1px solid var(--line);border-radius:10px;padding:2px 8px}
+  #stats{margin-left:auto;font-size:12px;color:var(--dim)}
+  main{flex:1;display:grid;grid-template-columns:380px 1fr;min-height:0}
+  #chat{display:flex;flex-direction:column;border-right:1px solid var(--line);background:var(--panel);min-height:0}
+  #log{flex:1;overflow-y:auto;padding:14px;display:flex;flex-direction:column;gap:10px}
+  .msg{padding:8px 12px;border-radius:10px;max-width:92%;white-space:pre-wrap}
+  .user{align-self:flex-end;background:#1c2940}
+  .bot{align-self:flex-start;background:#161b27;border:1px solid var(--line)}
+  .evt{align-self:center;font-size:11px;color:var(--dim);text-align:center}
+  .evt b{color:var(--text)}
+  form{display:flex;gap:8px;padding:12px;border-top:1px solid var(--line)}
+  input{flex:1;background:#0d1119;border:1px solid var(--line);border-radius:8px;color:var(--text);padding:9px 12px;outline:none}
+  button{background:var(--accent);border:0;border-radius:8px;color:#04101f;font-weight:600;padding:0 16px;cursor:pointer}
+  #graphwrap{position:relative;min-height:0}
+  canvas{width:100%;height:100%;display:block}
+  #legend{position:absolute;top:10px;left:12px;font-size:11px;color:var(--dim);background:rgba(11,14,20,.8);padding:8px 10px;border:1px solid var(--line);border-radius:8px}
+  #legend i{display:inline-block;width:9px;height:9px;border-radius:50%;margin-right:5px}
+  #tip{position:absolute;pointer-events:none;background:#161b27;border:1px solid var(--line);border-radius:8px;padding:6px 9px;font-size:12px;max-width:280px;display:none}
+</style>
+</head>
+<body>
+<header>
+  <h1>🧠 Engram</h1><span class="badge">MemoryAgent · Qwen Cloud</span>
+  <span class="badge" id="mode">…</span>
+  <span id="stats"></span>
+</header>
+<main>
+  <section id="chat">
+    <div id="log"><div class="msg bot">Hi! I'm Engram. Tell me about yourself — watch my memory grow on the right. Refresh the page later: I'll still remember.</div></div>
+    <form id="f"><input id="inp" autocomplete="off" placeholder="Tell me something, or ask what I remember…"><button>Send</button></form>
+  </section>
+  <section id="graphwrap">
+    <canvas id="cv"></canvas>
+    <div id="legend">
+      <div><i style="background:var(--fact)"></i>fact <i style="background:var(--preference)"></i>preference
+           <i style="background:var(--event)"></i>event <i style="background:var(--relation)"></i>relation</div>
+      <div><i style="background:var(--entity)"></i>entity <i style="background:var(--dead)"></i>superseded (struck out)</div>
+    </div>
+    <div id="tip"></div>
+  </section>
+</main>
+<script>
+const css = n => getComputedStyle(document.documentElement).getPropertyValue('--'+n).trim();
+const log = document.getElementById('log'), tip = document.getElementById('tip');
+let sessionId = localStorage.getItem('engram_session') || null;
+
+fetch('/api/health').then(r=>r.json()).then(h=>{
+  document.getElementById('mode').textContent = h.mock_mode ? 'MOCK MODE (no API key)' : 'LIVE · '+h.chat_model;
+});
+
+function addMsg(cls, text){const d=document.createElement('div');d.className='msg '+cls;d.textContent=text;log.appendChild(d);log.scrollTop=log.scrollHeight;}
+
+document.getElementById('f').addEventListener('submit', async e=>{
+  e.preventDefault();
+  const inp=document.getElementById('inp'), text=inp.value.trim(); if(!text) return;
+  inp.value=''; addMsg('user',text);
+  const r = await fetch('/api/chat',{method:'POST',headers:{'Content-Type':'application/json'},
+    body:JSON.stringify({message:text, session_id:sessionId})});
+  const j = await r.json();
+  sessionId=j.session_id; localStorage.setItem('engram_session',sessionId);
+  addMsg('bot', j.reply);
+  const ev=j.memory_events;
+  for(const m of ev.added) addMsg('evt','＋ memorized: '+m.text);
+  for(const m of ev.reinforced) addMsg('evt','↺ reinforced: '+m.text);
+  for(const s of ev.superseded) addMsg('evt','✗ superseded "'+s.old.text+'" → "'+s.new.text+'"');
+  loadGraph();
+});
+
+// ---- force-directed graph ----
+const cv=document.getElementById('cv'), ctx=cv.getContext('2d');
+let nodes=[], edges=[], pos={};
+function resize(){const r=cv.parentElement.getBoundingClientRect();cv.width=r.width*devicePixelRatio;cv.height=r.height*devicePixelRatio;ctx.setTransform(devicePixelRatio,0,0,devicePixelRatio,0,0);}
+window.addEventListener('resize',resize); resize();
+
+async function loadGraph(){
+  const g = await (await fetch('/api/graph')).json();
+  document.getElementById('stats').textContent =
+    g.stats.active+' active memories · '+(g.stats.memories-g.stats.active)+' superseded · '+g.stats.entities+' entities';
+  const W=cv.clientWidth,H=cv.clientHeight;
+  for(const n of g.nodes) if(!pos[n.id]) pos[n.id]={x:W/2+(Math.random()-.5)*200,y:H/2+(Math.random()-.5)*200,vx:0,vy:0};
+  nodes=g.nodes; edges=g.edges;
+}
+
+function tick(){
+  const W=cv.clientWidth,H=cv.clientHeight;
+  // repulsion
+  for(let i=0;i<nodes.length;i++)for(let j=i+1;j<nodes.length;j++){
+    const a=pos[nodes[i].id],b=pos[nodes[j].id];
+    let dx=a.x-b.x,dy=a.y-b.y,d2=dx*dx+dy*dy+40;const f=2600/d2;
+    const d=Math.sqrt(d2);dx/=d;dy/=d;
+    a.vx+=dx*f;a.vy+=dy*f;b.vx-=dx*f;b.vy-=dy*f;
+  }
+  // springs
+  for(const e of edges){
+    const a=pos[e.from],b=pos[e.to];if(!a||!b)continue;
+    const dx=b.x-a.x,dy=b.y-a.y,d=Math.sqrt(dx*dx+dy*dy)||1,f=(d-90)*0.004;
+    a.vx+=dx/d*f*d;a.vy+=dy/d*f*d;b.vx-=dx/d*f*d;b.vy-=dy/d*f*d;
+  }
+  for(const n of nodes){const p=pos[n.id];
+    p.vx+=(W/2-p.x)*0.0012;p.vy+=(H/2-p.y)*0.0012;
+    p.vx*=0.85;p.vy*=0.85;p.x+=p.vx;p.y+=p.vy;
+    p.x=Math.max(20,Math.min(W-20,p.x));p.y=Math.max(20,Math.min(H-20,p.y));}
+  draw(); requestAnimationFrame(tick);
+}
+
+function draw(){
+  ctx.clearRect(0,0,cv.clientWidth,cv.clientHeight);
+  for(const e of edges){const a=pos[e.from],b=pos[e.to];if(!a||!b)continue;
+    ctx.strokeStyle = e.type==='superseded_by' ? '#a04a4a' : '#26304466';
+    ctx.setLineDash(e.type==='superseded_by'?[4,4]:[]);
+    ctx.beginPath();ctx.moveTo(a.x,a.y);ctx.lineTo(b.x,b.y);ctx.stroke();ctx.setLineDash([]);}
+  for(const n of nodes){const p=pos[n.id];
+    const dead = n.type==='memory' && !n.active;
+    const col = dead ? css('dead') : css(n.type==='entity'?'entity':(n.kind||'fact'));
+    const r = n.type==='entity' ? 6 : 7+ (n.importance||0.5)*5 + (n.reinforcements||0)*1.5;
+    ctx.beginPath();ctx.arc(p.x,p.y,r,0,7);ctx.fillStyle=col;ctx.globalAlpha=dead?0.5:1;ctx.fill();ctx.globalAlpha=1;
+    if(n.type==='entity'){ctx.fillStyle='#c9c2ff';ctx.font='11px sans-serif';ctx.textAlign='center';
+      ctx.fillText(n.label, p.x, p.y-10);}
+  }
+}
+
+cv.addEventListener('mousemove',e=>{
+  const rect=cv.getBoundingClientRect(),mx=e.clientX-rect.left,my=e.clientY-rect.top;
+  let hit=null;
+  for(const n of nodes){const p=pos[n.id];if((p.x-mx)**2+(p.y-my)**2<14*14){hit=n;break;}}
+  if(hit){tip.style.display='block';tip.style.left=(mx+14)+'px';tip.style.top=(my+8)+'px';
+    tip.innerHTML = hit.type==='entity' ? '<b>'+hit.label+'</b>' :
+      (hit.active?'':'<s>')+hit.label+(hit.active?'':'</s>')+'<br><span style="color:#7b86a0">'+hit.kind+
+      ' · importance '+(hit.importance||0).toFixed(2)+(hit.active?'':' · SUPERSEDED')+'</span>';
+  } else tip.style.display='none';
+});
+
+loadGraph(); tick();
+</script>
+</body>
+</html>
